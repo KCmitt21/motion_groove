@@ -1,0 +1,58 @@
+# download.sh の CLIPS に貼り付ける一覧
+# 保存名|開始時刻|終了時刻|元動画名
+# 時刻は手元のMP4の先頭を基準とし、演奏の前後にある長いMCは外した。
+
+# George_Porter_Jr — Maple Leaf Bar、2026-03-07
+# 公開動画の曲目 https://www.youtube.com/watch?v=R8EpmUf3_oc
+# 冒頭は前曲の末尾。27:22はベースソロを含む。44:45は本編に続く短いコーダ。
+GPJ_01_曲名不明_末尾のみ|00:00:00|00:00:37|George_Porter_Jr
+GPJ_02_Runnin’ Pardner|00:00:40|00:06:21|George_Porter_Jr
+GPJ_03_All We Wanna Do|00:06:25|00:14:14|George_Porter_Jr
+GPJ_04_Wanna Get Funky|00:15:10|00:19:53|George_Porter_Jr
+GPJ_05_Just Kissed My Baby|00:20:33|00:27:22|George_Porter_Jr
+GPJ_06_It Ain’t No Use_ベースソロ含む|00:27:22|00:40:09|George_Porter_Jr
+GPJ_07_I Get High|00:40:25|00:44:45|George_Porter_Jr
+GPJ_08_He Bite Me (The Dragon)_コーダ|00:44:45|00:44:59|George_Porter_Jr
+
+# George_Runnin — Sweet ReLeaf Benefit、2026-03-22
+# 公開動画 https://www.youtube.com/watch?v=wSZDhUTbugA
+# 1曲目の曲名は試聴音源との照合による候補。14:43と23:13は演奏がつながる推定境界。
+# 30:26–34:18と41:08–42:34は、告知・出演者紹介などが主体。
+GR_01_See Me See Me See Me_曲名候補|00:00:10|00:07:41|George_Runnin
+GR_02_Good Old Funky Music|00:09:41|00:14:43|George_Runnin
+GR_03_I Need More Time|00:14:43|00:23:13|George_Runnin
+GR_04_Talkin’ Bout My Old Friends|00:23:13|00:30:26|George_Runnin
+GR_05_Proteins & Carbohydrates|00:34:18|00:41:08|George_Runnin
+GR_06_Come Back Jack|00:42:34|00:51:05|George_Runnin
+GR_07_Just Kissed My Baby|00:51:20|00:59:17|George_Runnin
+GR_08_All We Wanna Do|01:00:43|01:06:24|George_Runnin
+
+# Nth_Power_2 — Maple Leaf Bar、2025-02-26、Set II
+# 公開動画 https://www.youtube.com/watch?v=-Ry1UjUGsK4
+# 10:24、28:44、56:25、59:28、1:00:52は連続演奏中の推定境界。
+# 28:44以降の曲名と、1:00:52以降が独立した曲かどうかは特定できていない。
+# Only Love の末尾にはベースとドラムをフィーチャーした区間を含めた。
+Nth2_01_Only You|00:01:48|00:10:24|Nth_Power_2
+Nth2_02_Kid Charlemagne|00:10:24|00:18:30|Nth_Power_2
+Nth2_03_Right Now|00:20:23|00:28:44|Nth_Power_2
+Nth2_04_曲名未特定|00:28:44|00:41:19|Nth_Power_2
+Nth2_05_Only Love|00:42:54|00:56:25|Nth_Power_2
+Nth2_06_War|00:56:25|00:59:28|Nth_Power_2
+Nth2_07_No More Trouble|00:59:28|01:00:52|Nth_Power_2
+Nth2_08_フィナーレ_独立曲か未確認|01:00:52|01:06:47|Nth_Power_2
+
+# Nth_Power_1 — Maple Leaf Bar、2025-02-26、Set I
+# 公開動画の曲目 https://www.youtube.com/watch?v=tsqZ5a3t6YU
+# 公開説明欄は手元の演奏より約2分04秒遅いため、補正して演奏開始やMCと照合した。
+# Could It Be と Shining Star は、挿入曲の前後を別ファイルにする。
+Nth1_01_Reach Out|00:01:27|00:07:55|Nth_Power_1
+Nth1_02_Thirsty|00:07:55|00:13:24|Nth_Power_1
+Nth1_03_Spirits|00:13:24|00:25:57|Nth_Power_1
+Nth1_04_Could It Be_前半|00:27:46|00:35:26|Nth_Power_1
+Nth1_05_Tell Me If You Still Care|00:35:26|00:37:52|Nth_Power_1
+Nth1_06_Could It Be_再開|00:37:52|00:42:04|Nth_Power_1
+Nth1_07_A New Day|00:43:24|00:55:02|Nth_Power_1
+Nth1_08_100 Milly|00:55:41|01:04:03|Nth_Power_1
+Nth1_09_Shining Star_前半|01:04:24|01:12:44|Nth_Power_1
+Nth1_10_Mighty Mighty|01:12:44|01:15:29|Nth_Power_1
+Nth1_11_Shining Star_再開|01:15:29|01:19:58|Nth_Power_1

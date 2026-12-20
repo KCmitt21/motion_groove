@@ -48,11 +48,14 @@ def probe_audio_start(path: Path) -> float:
 
 
 def analyze_audio(path: Path, sample_rate: int = 48000, hop_length: int = 512,
-                  time_offset_sec: float = 0.0, duration_sec: float | None = None) -> AudioFeatures:
+                  time_offset_sec: float = 0.0, duration_sec: float | None = None,
+                  load_offset_sec: float = 0.0) -> AudioFeatures:
     if duration_sec is not None and duration_sec <= 0:
         empty = np.array([], dtype=float)
         return AudioFeatures(empty, empty.copy(), empty.copy(), empty.copy(), sample_rate)
-    samples, sr = librosa.load(path, sr=sample_rate, mono=True, duration=duration_sec)
+    samples, sr = librosa.load(
+        path, sr=sample_rate, mono=True, offset=load_offset_sec, duration=duration_sec
+    )
     if not len(samples):
         empty = np.array([], dtype=float)
         return AudioFeatures(empty, empty.copy(), empty.copy(), empty.copy(), sr)

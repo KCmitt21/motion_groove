@@ -83,9 +83,20 @@ class SynchronizedVideoReader:
         for cap in self.captures.values():
             cap.release()
 
-    def frames(self, max_frames: int | None = None) -> Iterator[tuple[int, float, dict[str, object]]]:
-        limit = self.shortest_frame_count if max_frames is None else min(max_frames, self.shortest_frame_count)
-        for frame_idx in range(limit):
+    def frames(self, max_frames: int | None = None,
+               start_frame: int = 0) -> Iterator[tuple[int, float, dict[str, object]]]:
+        if start_frame < 0:
+            raise ValueError(f"start_frame must be non-negative, got {start_frame}")
+        if max_frames is not None and max_frames < 0:
+            raise ValueError(f"max_frames must be non-negative, got {max_frames}")
+        if start_frame:
+            for camera, cap in self.captures.items():
+                if not cap.set(cv2.CAP_PROP_POS_FRAMES, start_frame):
+                    raise RuntimeError(f"Cannot seek {camera} to frame {start_frame}")
+        stop_frame = self.shortest_frame_count
+        if max_frames is not None:
+            stop_frame = min(start_frame + max_frames, stop_frame)
+        for frame_idx in range(start_frame, stop_frame):
             batch = {}
             ok_all = True
             for camera, cap in self.captures.items():

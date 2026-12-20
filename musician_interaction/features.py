@@ -11,6 +11,242 @@ BODY_INDEX = {
     "upper_body": [5, 6, 11, 12],
 }
 
+UPPER_BODY_KEYPOINTS = ("left_shoulder", "right_shoulder", "left_hip", "right_hip")
+
+
+def _smoothing_kernel(config: dict) -> np.ndarray:
+    method = str(config.get("method", "gaussian"))
+    radius = int(config.get("radius_frames", 3))
+    if radius < 0:
+        raise ValueError(f"motion smoothing radius_frames must be non-negative, got {radius}")
+    offsets = np.arange(-radius, radius + 1, dtype=float)
+    if method == "moving_average":
+        return np.ones(len(offsets), dtype=float)
+    if method == "gaussian":
+        sigma = float(config.get("gaussian_sigma_frames", 1.5))
+        if not np.isfinite(sigma) or sigma <= 0:
+            raise ValueError(
+                "motion smoothing gaussian_sigma_frames must be positive and finite"
+            )
+        return np.exp(-(offsets ** 2) / (2 * sigma ** 2))
+    raise ValueError(f"Unsupported motion smoothing method: {method}")
+
+
+def _smooth_contiguous_values(frame_indices: np.ndarray, values: np.ndarray,
+                              valid: np.ndarray, kernel: np.ndarray) -> np.ndarray:
+    """Smooth only within consecutive valid runs; never fill or bridge missing frames."""
+    result = np.full(len(values), np.nan, dtype=float)
+    radius = len(kernel) // 2
+    index = 0
+    while index < len(values):
+        if not valid[index]:
+            index += 1
+            continue
+        end = index + 1
+        while (
+            end < len(values)
+            and valid[end]
+            and frame_indices[end] == frame_indices[end - 1] + 1
+        ):
+            end += 1
+        for current in range(index, end):
+            left = max(index, current - radius)
+            right = min(end, current + radius + 1)
+            kernel_left = radius - (current - left)
+            weights = kernel[kernel_left:kernel_left + right - left]
+            result[current] = float(np.average(values[left:right], weights=weights))
+        index = end
+    return result
+
+
+def _body_scale_2d(points: dict[str, np.ndarray]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    shoulder_mid = (points["left_shoulder"] + points["right_shoulder"]) / 2
+    hip_mid = (points["left_hip"] + points["right_hip"]) / 2
+    shoulder_width = np.linalg.norm(
+        points["left_shoulder"] - points["right_shoulder"], axis=1
+    )
+    torso_length = np.linalg.norm(shoulder_mid - hip_mid, axis=1)
+    return shoulder_width, torso_length, (shoulder_width + torso_length) / 2
+
+
+def upper_body_motion_from_keypoints(
+    keypoints: pd.DataFrame,
+    fps: float,
+    frame_sizes: dict[str, tuple[int, int]],
+    score_threshold: float = .3,
+    config: dict | None = None,
+) -> pd.DataFrame:
+    """Build robust 2D torso motion from a fixed four-keypoint configuration."""
+    if keypoints.empty:
+        return pd.DataFrame()
+    config = config or {}
+    minimum_scale = float(config.get("minimum_body_scale_px", 20.0))
+    if not np.isfinite(minimum_scale) or minimum_scale <= 0:
+        raise ValueError("minimum_body_scale_px must be positive and finite")
+    kernel = _smoothing_kernel(config.get("smoothing", {}))
+    selected = keypoints[keypoints["keypoint"].isin(UPPER_BODY_KEYPOINTS)]
+    rows = []
+    for (camera, performer), data in selected.groupby(["camera", "performer"], sort=False):
+        base = data[["frame_idx", "time_sec"]].drop_duplicates("frame_idx").sort_values("frame_idx")
+        if base.empty:
+            continue
+        frame_indices = base["frame_idx"].to_numpy(dtype=int)
+        points: dict[str, np.ndarray] = {}
+        scores: dict[str, np.ndarray] = {}
+        for name in UPPER_BODY_KEYPOINTS:
+            point_data = data[data["keypoint"].eq(name)].drop_duplicates("frame_idx").set_index("frame_idx")
+            points[name] = np.column_stack([
+                base["frame_idx"].map(point_data["x"]).to_numpy(dtype=float),
+                base["frame_idx"].map(point_data["y"]).to_numpy(dtype=float),
+            ])
+            scores[name] = base["frame_idx"].map(point_data["score"]).to_numpy(dtype=float)
+        all_valid = np.ones(len(base), dtype=bool)
+        for name in UPPER_BODY_KEYPOINTS:
+            all_valid &= np.isfinite(points[name]).all(axis=1)
+            all_valid &= np.isfinite(scores[name]) & (scores[name] >= score_threshold)
+        center = np.mean(np.stack([points[name] for name in UPPER_BODY_KEYPOINTS]), axis=0)
+        shoulder_width, torso_length, body_scale = _body_scale_2d(points)
+        all_valid &= np.isfinite(body_scale) & (body_scale >= minimum_scale)
+        center[~all_valid] = np.nan
+        shoulder_width[~all_valid] = np.nan
+        torso_length[~all_valid] = np.nan
+        body_scale[~all_valid] = np.nan
+        x_smoothed = _smooth_contiguous_values(
+            frame_indices, center[:, 0], all_valid, kernel
+        )
+        y_smoothed = _smooth_contiguous_values(
+            frame_indices, center[:, 1], all_valid, kernel
+        )
+        scale_smoothed = _smooth_contiguous_values(
+            frame_indices, body_scale, all_valid, kernel
+        )
+        consecutive = np.r_[False, np.diff(frame_indices) == 1]
+        valid_speed = (
+            consecutive
+            & np.isfinite(x_smoothed) & np.isfinite(y_smoothed)
+            & np.isfinite(np.r_[np.nan, x_smoothed[:-1]])
+            & np.isfinite(np.r_[np.nan, y_smoothed[:-1]])
+        )
+        displacement = np.hypot(
+            np.diff(x_smoothed, prepend=np.nan), np.diff(y_smoothed, prepend=np.nan)
+        )
+        speed_px = np.where(valid_speed, displacement * fps, np.nan)
+        scale_reference = str(config.get("scale_reference", "track_median"))
+        if scale_reference == "track_median":
+            reference_value = float(np.nanmedian(body_scale))
+            pair_scale = np.full(len(base), reference_value)
+        elif scale_reference == "framewise":
+            reference_value = np.nan
+            pair_scale = (scale_smoothed + np.r_[np.nan, scale_smoothed[:-1]]) / 2
+        else:
+            raise ValueError(f"Unsupported body scale_reference: {scale_reference}")
+        speed_body_scale = np.where(valid_speed, speed_px / pair_scale, np.nan)
+        width, height = frame_sizes[camera]
+        diagonal = float(np.hypot(width, height))
+        mean_score = np.mean(np.column_stack(list(scores.values())), axis=1)
+        for index, frame_idx in enumerate(frame_indices):
+            rows.append({
+                "frame_idx": frame_idx,
+                "time_sec": float(base["time_sec"].iloc[index]),
+                "camera": camera,
+                "performer": performer,
+                "feature": "upper_body",
+                "x": center[index, 0],
+                "y": center[index, 1],
+                "x_smoothed": x_smoothed[index],
+                "y_smoothed": y_smoothed[index],
+                "score": mean_score[index] if all_valid[index] else np.nan,
+                "frame_width": width,
+                "frame_height": height,
+                "all_four_keypoints_valid": bool(all_valid[index]),
+                "shoulder_width_px": shoulder_width[index],
+                "torso_length_px": torso_length[index],
+                "body_scale_px": body_scale[index],
+                "body_scale_smoothed_px": scale_smoothed[index],
+                "body_scale_reference_px": (
+                    reference_value if scale_reference == "track_median" else pair_scale[index]
+                ),
+                "speed_px_s": speed_px[index],
+                "speed_frame_diagonal_s": speed_px[index] / diagonal,
+                "speed_body_scale_s": speed_body_scale[index],
+                "speed_norm_s": speed_body_scale[index],
+                "normalization_method": "mean_shoulder_width_and_torso_length",
+                "scale_reference": scale_reference,
+                "smoothing_method": str(config.get("smoothing", {}).get("method", "gaussian")),
+            })
+    return pd.DataFrame(rows)
+
+
+def upper_body_motion_from_3d(
+    points_3d: pd.DataFrame,
+    fps: float,
+    config: dict | None = None,
+) -> pd.DataFrame:
+    """Build camera-independent torso motion when calibrated multi-view 3D exists."""
+    if points_3d.empty:
+        return pd.DataFrame()
+    config = config or {}
+    minimum_scale = float(config.get("minimum_body_scale_m", .05))
+    kernel = _smoothing_kernel(config.get("smoothing", {}))
+    selected = points_3d[points_3d["keypoint"].isin(UPPER_BODY_KEYPOINTS)]
+    rows = []
+    for performer, data in selected.groupby("performer", sort=False):
+        base = data[["frame_idx", "time_sec"]].drop_duplicates("frame_idx").sort_values("frame_idx")
+        frame_indices = base["frame_idx"].to_numpy(dtype=int)
+        points = {}
+        valid = np.ones(len(base), dtype=bool)
+        for name in UPPER_BODY_KEYPOINTS:
+            point_data = data[data["keypoint"].eq(name)].drop_duplicates("frame_idx").set_index("frame_idx")
+            points[name] = np.column_stack([
+                base["frame_idx"].map(point_data[axis]).to_numpy(dtype=float)
+                for axis in ("x_m", "y_m", "z_m")
+            ])
+            valid &= np.isfinite(points[name]).all(axis=1)
+        center = np.mean(np.stack([points[name] for name in UPPER_BODY_KEYPOINTS]), axis=0)
+        shoulder_width, torso_length, body_scale = _body_scale_2d(points)
+        valid &= np.isfinite(body_scale) & (body_scale >= minimum_scale)
+        center[~valid] = np.nan
+        body_scale[~valid] = np.nan
+        smoothed = np.column_stack([
+            _smooth_contiguous_values(frame_indices, center[:, axis], valid, kernel)
+            for axis in range(3)
+        ])
+        scale_smoothed = _smooth_contiguous_values(frame_indices, body_scale, valid, kernel)
+        consecutive = np.r_[False, np.diff(frame_indices) == 1]
+        displacement = np.linalg.norm(np.diff(smoothed, axis=0, prepend=np.nan), axis=1)
+        valid_speed = consecutive & np.isfinite(displacement)
+        speed_m = np.where(valid_speed, displacement * fps, np.nan)
+        scale_reference = str(config.get("scale_reference", "track_median"))
+        if scale_reference == "track_median":
+            reference_value = float(np.nanmedian(body_scale))
+            pair_scale = np.full(len(base), reference_value)
+        elif scale_reference == "framewise":
+            reference_value = np.nan
+            pair_scale = (scale_smoothed + np.r_[np.nan, scale_smoothed[:-1]]) / 2
+        else:
+            raise ValueError(f"Unsupported body scale_reference: {scale_reference}")
+        speed_normalized = np.where(valid_speed, speed_m / pair_scale, np.nan)
+        for index, frame_idx in enumerate(frame_indices):
+            rows.append({
+                "frame_idx": frame_idx, "time_sec": float(base["time_sec"].iloc[index]),
+                "camera": "triangulated_3d", "performer": performer, "feature": "upper_body",
+                "x": center[index, 0], "y": center[index, 1], "z": center[index, 2],
+                "x_smoothed": smoothed[index, 0], "y_smoothed": smoothed[index, 1],
+                "z_smoothed": smoothed[index, 2], "all_four_keypoints_valid": bool(valid[index]),
+                "shoulder_width_m": shoulder_width[index] if valid[index] else np.nan,
+                "torso_length_m": torso_length[index] if valid[index] else np.nan,
+                "body_scale_m": body_scale[index], "body_scale_smoothed_m": scale_smoothed[index],
+                "body_scale_reference_m": (
+                    reference_value if scale_reference == "track_median" else pair_scale[index]
+                ),
+                "speed_m_s": speed_m[index], "speed_body_scale_s": speed_normalized[index],
+                "speed_norm_s": speed_normalized[index],
+                "normalization_method": "3d_mean_shoulder_width_and_torso_length",
+                "scale_reference": scale_reference,
+                "smoothing_method": str(config.get("smoothing", {}).get("method", "gaussian")),
+            })
+    return pd.DataFrame(rows)
+
 
 def positions_to_motion(positions: pd.DataFrame, fps: float) -> pd.DataFrame:
     """Create framewise 2D speeds without bridging missing or nonconsecutive frames."""
@@ -40,14 +276,102 @@ def lagged_correlation(
         else:
             a, b = first, second
         valid = np.isfinite(a) & np.isfinite(b)
-        corr = np.corrcoef(a[valid], b[valid])[0, 1] if valid.sum() >= min_samples else np.nan
+        corr = (np.corrcoef(a[valid], b[valid])[0, 1]
+                if valid.sum() >= min_samples and np.std(a[valid]) > 0 and np.std(b[valid]) > 0
+                else np.nan)
         rows.append({"lag_frames": lag, "correlation": corr, "n_samples": int(valid.sum())})
     return pd.DataFrame(rows)
 
 
-def performer_cross_correlations(motion: pd.DataFrame, fps: float, max_lag_sec: float) -> pd.DataFrame:
+def all_performer_cross_correlations(
+    motion: pd.DataFrame, fps: float, max_lag_sec: float, performers: list[str],
+    cameras: dict[str, str],
+) -> pd.DataFrame:
+    """All unordered pairs, preserving missing frames and excluding scene boundaries."""
+    from itertools import combinations
+
+    if not performers or len(set(performers)) != len(performers):
+        raise ValueError("performers must contain distinct IDs")
+    if set(cameras) != set(performers):
+        raise ValueError("cameras must define one source camera per performer")
+    upper = motion[motion["feature"].eq("upper_body")]
+    series = {}
+    frames = np.arange(int(upper.frame_idx.min()), int(upper.frame_idx.max()) + 1)
+    for role in performers:
+        data = upper[upper.performer.eq(role) & upper.camera.eq(cameras[role])]
+        series[role] = data.drop_duplicates("frame_idx").set_index("frame_idx").reindex(frames)
+    results = []
+    for first, second in combinations(performers, 2):
+        a = series[first].speed_norm_s.to_numpy()
+        b = series[second].speed_norm_s.to_numpy()
+        sa = series[first].get("scene_id", pd.Series(0, index=frames)).to_numpy()
+        sb = series[second].get("scene_id", pd.Series(0, index=frames)).to_numpy()
+        for lag in range(-int(round(max_lag_sec * fps)), int(round(max_lag_sec * fps)) + 1):
+            if lag > 0:
+                av, bv, asc, bsc = a[:-lag], b[lag:], sa[:-lag], sb[lag:]
+            elif lag < 0:
+                av, bv, asc, bsc = a[-lag:], b[:lag], sa[-lag:], sb[:lag]
+            else:
+                av, bv, asc, bsc = a, b, sa, sb
+            valid = np.isfinite(av) & np.isfinite(bv) & (asc == bsc)
+            count = int(valid.sum())
+            correlation = (float(np.corrcoef(av[valid], bv[valid])[0, 1])
+                           if count >= 20 and np.std(av[valid]) > 0 and np.std(bv[valid]) > 0 else np.nan)
+            results.append({"camera": f"{first}__{second}", "performer_a": first,
+                            "performer_b": second, "camera_a": cameras[first], "camera_b": cameras[second],
+                            "lag_frames": lag, "lag_sec": lag / fps, "correlation": correlation,
+                            "n_samples": count, "positive_lag_meaning": f"{second} follows {first}"})
+    return pd.DataFrame(results, columns=["camera", "performer_a", "performer_b", "camera_a", "camera_b",
+                                         "lag_frames", "lag_sec", "correlation", "n_samples", "positive_lag_meaning"])
+
+
+def performer_cross_correlations(
+    motion: pd.DataFrame,
+    fps: float,
+    max_lag_sec: float,
+    config: dict | None = None,
+) -> pd.DataFrame:
     rows = []
     subset = motion[motion["feature"] == "upper_body"]
+    config = config or {}
+    source_cameras = config.get("cameras", {})
+    if config.get("performers"):
+        return all_performer_cross_correlations(motion, fps, max_lag_sec, config["performers"], source_cameras)
+    if source_cameras:
+        required = {"guitarist", "bassist"}
+        if set(source_cameras) != required:
+            raise ValueError(
+                "analysis.performer_cross_correlation.cameras must define "
+                "exactly guitarist and bassist"
+            )
+        series = {}
+        for performer in ("guitarist", "bassist"):
+            selected = subset[
+                subset["camera"].eq(source_cameras[performer])
+                & subset["performer"].eq(performer)
+            ].drop_duplicates("frame_idx")
+            series[performer] = selected.set_index("frame_idx")["speed_norm_s"]
+        available = [values.index for values in series.values() if not values.empty]
+        if len(available) != 2:
+            return pd.DataFrame(columns=[
+                "camera", "guitarist_camera", "bassist_camera", "lag_frames", "lag_sec",
+                "correlation", "n_samples", "positive_lag_meaning",
+            ])
+        full_index = np.arange(
+            min(int(index.min()) for index in available),
+            max(int(index.max()) for index in available) + 1,
+        )
+        result = lagged_correlation(
+            series["guitarist"].reindex(full_index).to_numpy(),
+            series["bassist"].reindex(full_index).to_numpy(),
+            int(round(max_lag_sec * fps)),
+        )
+        result.insert(0, "camera", str(config.get("label", "close_pair")))
+        result.insert(1, "guitarist_camera", source_cameras["guitarist"])
+        result.insert(2, "bassist_camera", source_cameras["bassist"])
+        result["lag_sec"] = result["lag_frames"] / fps
+        result["positive_lag_meaning"] = "bassist follows guitarist"
+        return result
     for camera, camera_data in subset.groupby("camera"):
         pivot = camera_data.pivot_table(index="frame_idx", columns="performer", values="speed_norm_s")
         if not {"guitarist", "bassist"}.issubset(pivot.columns):

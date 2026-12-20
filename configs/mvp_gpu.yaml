@@ -77,6 +77,27 @@ laeo:
     method: gaussian
     radius_frames: 10              # 中心フレームの前後10フレームを使用。
     gaussian_sigma_frames: 4.0
+    max_gap_frames: 3              # 両端に有効値がある短い欠損だけを線形補間。
+  # closeは人物ごとの参照角度を連続スコア化し、外れ値と短いtrackを除いてから平滑化する。
+  # 初期値は既存の相互注視候補から算出。最終解析前に目視ラベルで再調整すること。
+  close_reference:
+    enabled: true
+    minimum_track_frames: 3
+    weight_when_both: 0.5          # 両方有効ならcloseとwideの幾何平均。
+    smoothing: {method: gaussian, radius_frames: 10, gaussian_sigma_frames: 4.0}
+    performers:
+      bassist:
+        camera: cam_bass_close
+        yaw_deg: -46.2
+        pitch_deg: 10.5
+        sigma_yaw_deg: 15.0
+        sigma_pitch_deg: 10.0
+      guitarist:
+        camera: cam_guitar_close
+        yaw_deg: 40.6
+        pitch_deg: 4.4
+        sigma_yaw_deg: 15.0
+        sigma_pitch_deg: 10.0
 
 instruments:
   # YOLO PoseまたはDLCで作った5点CSVをカメラ別に指定する。
@@ -99,6 +120,39 @@ audio:
 analysis:
   max_lag_sec: 2.0
   event_window_sec: 1.0
+  performer_cross_correlation:
+    label: close_pair
+    cameras: {guitarist: cam_guitar_close, bassist: cam_bass_close}
+    motion_source: auto
+    motion:
+      minimum_body_scale_px: 20.0
+      minimum_body_scale_m: 0.05
+      scale_reference: track_median
+      smoothing: {method: gaussian, radius_frames: 3, gaussian_sigma_frames: 1.5}
+  periodic_synchrony:
+    enabled: true
+    coordinate_source: auto
+    cameras: {guitarist: cam_guitar_close, bassist: cam_bass_close}
+    fallback_2d_axis: depth_proxy
+    tempo_bpm: 180.0
+    tempo_min_bpm: 40.0
+    tempo_max_bpm: 240.0
+    beats_per_bar: 4
+    band_relative_half_width: 0.15
+    minimum_frequency_hz: 0.25
+    maximum_frequency_hz: 4.0
+    frequency_count: 48
+    morlet_omega0: 6.0
+    surrogate_count: 200
+    minimum_shift_sec: 5.0
+    pointwise_alpha: 0.05
+    cluster_alpha: 0.05
+    random_seed: 20261007
+    segments:
+      - {label: "37-49 s", start_sec: 37.0, end_sec: 49.0}
+      - {label: "49-91 s", start_sec: 49.0, end_sec: 91.0}
+      - {label: "91-111 s", start_sec: 91.0, end_sec: 111.0}
+      - {label: "111-127 s", start_sec: 111.0, end_sec: 127.0}
   instrument_motion:
     # 画像上の上向き速度と3〜9 Hzのネック角周期揺れ。実データで要調整。
     rise_velocity_threshold_norm_s: 0.02
@@ -134,3 +188,35 @@ calibration:
     square_length_m: 0.040
     marker_length_m: 0.030
     reference_camera: cam_wide
+
+# 校正板が撮影されていない既存映像向け。静止背景から当時のカメラ相対姿勢を推定する。
+# メートル単位ではなく任意の共通scene scaleであり、結果には感度・再投影誤差を併記する。
+posthoc_calibration:
+  output_directory: out/mvp_gpu/posthoc_3d
+  reference_camera: cam_wide
+  performer_cameras: {guitarist: cam_guitar_close, bassist: cam_bass_close}
+  triangulation_keypoints: [nose, left_eye, right_eye, left_ear, right_ear, left_shoulder, right_shoulder, left_hip, right_hip]
+  sample_start_sec: 37.0
+  sample_end_sec: 127.0
+  sample_count: 12
+  feature_scale: 0.5
+  maximum_features: 12000
+  match_ratio: 0.72
+  mutual_matching: true
+  person_mask_margin_fraction: 0.20
+  fundamental_ransac_threshold_px: 1.5
+  fundamental_confidence: 0.999
+  minimum_fundamental_inliers: 25
+  minimum_auxiliary_inliers: 10
+  minimum_three_view_triplets: 4
+  shared_focal_length_px: auto
+  horizontal_fov_prior_deg: 90.0
+  focal_prior_weight: 0.0001
+  focal_length_bounds_width_ratio: [0.3, 2.0]
+  maximum_essential_singular_mismatch: 0.02
+  require_common_scale: true
+  maximum_three_view_scale_mad_fraction: 0.10
+  triangulation_quality:
+    minimum_triangulation_angle_deg: 1.0
+    maximum_reprojection_error_px: 8.0
+    require_positive_depth: true

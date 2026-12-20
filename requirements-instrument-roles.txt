@@ -1,0 +1,2 @@
+# Optional OWLv2 backend for --instrument-roles. Install in the analysis environment.
+transformers==4.49.0

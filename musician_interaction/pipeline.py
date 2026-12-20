@@ -14,16 +14,22 @@ from .face import FaceRoiState, build_face_estimator, infer_pose_guided_faces
 from .features import (
     BODY_INDEX, audio_motion_correlations, event_triggered_average,
     instrument_motion_events, instrument_pose_motion, performer_cross_correlations, positions_to_motion,
+    upper_body_motion_from_3d, upper_body_motion_from_keypoints,
 )
 from .gaze import classify_gaze_detailed
 from .instruments import InstrumentKeypointStore
-from .laeo import laeo_frame_row, smooth_laeo_scores
-from .outputs import OverlayWriter, draw_overlay, save_graphs, write_manifest, write_table
+from .laeo import fuse_close_reference_scores, laeo_frame_row
+from .outputs import (
+    OverlayWriter, draw_overlay, save_graphs, save_periodic_synchrony_graphs,
+    write_manifest, write_table,
+)
+from .periodic_synchrony import analyze_periodic_synchrony
 from .pose import PerformerTracker, build_pose_estimator
+from .person_tracking import RoleTracker
 from .qc import estimate_sync_offsets, instrument_quality, keypoint_quality, reprojection_quality
 from .triangulation import triangulate_table
 from .types import INSTRUMENT_POINTS, PERFORMERS, InstrumentPose
-from .video import FPS, SynchronizedVideoReader, probe_timecodes
+from .video import FPS, SynchronizedVideoReader, probe_timecodes, time_sec
 
 
 BODY_NAMES = (
@@ -87,7 +93,9 @@ def _head_angular_velocity(heads: pd.DataFrame, fps: float) -> pd.DataFrame:
     return heads
 
 
-def run_pipeline(config: AppConfig, max_seconds: float | None = None, max_frames: int | None = None) -> dict[str, Any]:
+def run_pipeline(config: AppConfig, max_seconds: float | None = None,
+                 max_frames: int | None = None, start_seconds: float = 0.0,
+                 pose_estimator=None) -> dict[str, Any]:
     data = config.data
     input_metadata = inspect_inputs(config)
     output_dir = config.resolve(data["output"]["directory"])
@@ -95,40 +103,61 @@ def run_pipeline(config: AppConfig, max_seconds: float | None = None, max_frames
     camera_configs = data["video"]["cameras"]
     camera_paths = {name: config.resolve(item["path"]) for name, item in camera_configs.items()}
     fps = float(FPS)
+    start_seconds = float(start_seconds)
+    if not np.isfinite(start_seconds) or start_seconds < 0:
+        raise ValueError(f"start_seconds must be non-negative and finite, got {start_seconds}")
+    start_frame = int(math.ceil(start_seconds * fps))
+    if start_frame >= input_metadata["shortest_frame_count"]:
+        raise ValueError(
+            f"Analysis start frame {start_frame} is outside the synchronized video range "
+            f"(0..{input_metadata['shortest_frame_count'] - 1})"
+        )
     configured_seconds = data["video"].get("max_seconds", 60.0)
     selected_seconds = max_seconds if max_seconds is not None else configured_seconds
     seconds_limit = None if selected_seconds is None else float(selected_seconds)
+    if seconds_limit is not None and (not np.isfinite(seconds_limit) or seconds_limit <= 0):
+        raise ValueError(f"max_seconds must be positive and finite, got {seconds_limit}")
+    if max_frames is not None and max_frames <= 0:
+        raise ValueError(f"max_frames must be positive, got {max_frames}")
     frame_limit = max_frames
     if seconds_limit is not None:
         seconds_frames = int(math.ceil(seconds_limit * fps))
         frame_limit = seconds_frames if frame_limit is None else min(frame_limit, seconds_frames)
+    analysis_start_time = time_sec(start_frame)
+    analysis_end_time = time_sec(start_frame + frame_limit) if frame_limit is not None else None
 
     audio_config = data.get("audio", {})
     sample_rate = int(audio_config.get("sample_rate", 48000))
+    hop_length = int(audio_config.get("hop_length", 512))
     audio_by_camera = {}
+
+    def analyze_window(path: Path, source_start_time: float):
+        load_start_time = max(analysis_start_time, source_start_time)
+        load_offset = load_start_time - source_start_time
+        duration = None if analysis_end_time is None else max(0.0, analysis_end_time - load_start_time)
+        return analyze_audio(
+            path, sample_rate, hop_length, time_offset_sec=load_start_time,
+            duration_sec=duration, load_offset_sec=load_offset,
+        )
+
     external_wav = audio_config.get("wav_path")
     if external_wav:
         primary_path = config.resolve(external_wav)
         wav_offset = float(audio_config.get("wav_offset_sec", 0.0))
-        wav_duration = None if seconds_limit is None else max(0.0, seconds_limit - wav_offset)
-        primary_audio = analyze_audio(primary_path, sample_rate, int(audio_config.get("hop_length", 512)),
-                                      wav_offset, wav_duration)
+        primary_audio = analyze_window(primary_path, wav_offset)
     else:
         for camera, source in camera_paths.items():
             wav = output_dir / "audio" / f"{camera}.wav"
             start_offset = probe_audio_start(source)
             extract_audio(source, wav, sample_rate)
-            audio_duration = None if seconds_limit is None else max(0.0, seconds_limit - start_offset)
-            audio_by_camera[camera] = analyze_audio(
-                wav, sample_rate, int(audio_config.get("hop_length", 512)), start_offset, audio_duration
-            )
+            audio_by_camera[camera] = analyze_window(wav, start_offset)
         primary_camera = audio_config.get("source_camera", next(iter(camera_paths)))
         primary_audio = audio_by_camera[primary_camera]
 
     pose_config = data["pose"]
     backend = pose_config.get("backend", "mmpose")
     if backend == "mmpose":
-        shared_pose = build_pose_estimator(pose_config, 2)
+        shared_pose = pose_estimator if pose_estimator is not None else build_pose_estimator(pose_config, 2)
         estimators = {camera: shared_pose for camera in camera_paths}
     else:
         estimators = {camera: build_pose_estimator(pose_config, len(item["visible_performers"]))
@@ -138,6 +167,13 @@ def run_pipeline(config: AppConfig, max_seconds: float | None = None, max_frames
                                  float(pose_config.get("keypoint_score_threshold", 0.3)))
         for camera, item in camera_configs.items()
     }
+    tracking_config = data.get("tracking", {})
+    role_trackers = {
+        camera: RoleTracker(item["visible_performers"], fps, {
+            **tracking_config, "initial_left_to_right": item["initial_left_to_right"],
+        }) for camera, item in camera_configs.items()
+    } if tracking_config.get("enabled", False) else {}
+    tracking_rows = []
     face_config = data.get("face", {"enabled": False})
     face_estimators = {camera: build_face_estimator(face_config, config.resolve)
                        for camera in camera_paths}
@@ -170,6 +206,7 @@ def run_pipeline(config: AppConfig, max_seconds: float | None = None, max_frames
     overlay_enabled = bool(data["output"].get("overlay_video", True))
     writers: dict[str, OverlayWriter] = {}
     processed = 0
+    warmup_frames = 0
     termination = "frame_limit"
     try:
         with SynchronizedVideoReader(camera_paths) as reader:
@@ -177,12 +214,25 @@ def run_pipeline(config: AppConfig, max_seconds: float | None = None, max_frames
                 writers = {camera: OverlayWriter(output_dir / "overlays" / f"{camera}.mp4", info.width,
                                                   info.height, fps, float(data["output"].get("overlay_scale", 0.5)))
                            for camera, info in reader.infos.items()}
-            for frame_idx, timestamp, frames in reader.frames(frame_limit):
+            read_start = 0 if role_trackers and tracking_config.get("warmup_from_start", False) else start_frame
+            read_limit = None if frame_limit is None else frame_limit + start_frame - read_start
+            for frame_idx, timestamp, frames in reader.frames(read_limit, read_start):
+                if frame_idx < start_frame:
+                    for camera, frame in frames.items():
+                        detections = estimators[camera].infer(frame)
+                        role_trackers[camera].assign(detections, frame, frame_idx)
+                    warmup_frames += 1
+                    continue
                 processed += 1
                 frame_rows.append({"frame_idx": frame_idx, "time_sec": timestamp, "all_cameras_read": True})
                 for camera, frame in frames.items():
                     detections = estimators[camera].infer(frame)
-                    assigned = trackers[camera].assign(detections)
+                    if camera in role_trackers:
+                        assigned = role_trackers[camera].assign(detections, frame, frame_idx)
+                        tracking_rows.extend({**row, "camera": camera}
+                                             for row in role_trackers[camera].last_rows)
+                    else:
+                        assigned = trackers[camera].assign(detections)
                     heads = infer_pose_guided_faces(
                         face_estimators[camera], frame, assigned, score_threshold,
                         face_roi_config, face_roi_states[camera],
@@ -249,7 +299,7 @@ def run_pipeline(config: AppConfig, max_seconds: float | None = None, max_frames
                                                     "frame_height": frame.shape[0]})
                     if overlay_enabled:
                         writers[camera].write(draw_overlay(frame, assigned, instruments, heads, gaze_labels, score_threshold))
-            if processed >= reader.shortest_frame_count:
+            if start_frame + processed >= reader.shortest_frame_count:
                 termination = "shortest_video_end"
     finally:
         for writer in writers.values():
@@ -263,11 +313,74 @@ def run_pipeline(config: AppConfig, max_seconds: float | None = None, max_frames
         "frame_idx", "timestamp", "time_sec", "camera", "performer_A", "performer_B",
         "theta_A", "theta_B", "p_A", "p_B", "laeo_score",
     ]
-    laeo = smooth_laeo_scores(
-        pd.DataFrame(laeo_rows, columns=laeo_columns), laeo_config.get("smoothing", {})
+    laeo = fuse_close_reference_scores(
+        pd.DataFrame(laeo_rows, columns=laeo_columns), heads, laeo_config
     )
     instruments = pd.DataFrame(instrument_rows)
-    motion = positions_to_motion(pd.DataFrame(position_rows), fps)
+    analysis_config = data.get("analysis", {})
+    cross_config = dict(analysis_config.get("performer_cross_correlation", {}))
+    motion_config = cross_config.get("motion", {})
+    frame_sizes = {
+        camera: (int(metadata["width"]), int(metadata["height"]))
+        for camera, metadata in input_metadata["cameras"].items()
+    }
+    basic_motion = positions_to_motion(pd.DataFrame(position_rows), fps)
+    tracking = pd.DataFrame(tracking_rows)
+    motion_keypoints = keypoints
+    if not tracking.empty:
+        tracking = tracking.sort_values(["camera", "performer", "frame_idx"])
+        identity_groups = tracking.groupby(["camera", "performer"], sort=False)
+        boundary = identity_groups["scene_id"].diff().ne(0) | identity_groups["identity_epoch"].diff().ne(0)
+        boundaries = tracking.loc[boundary, ["camera", "performer", "frame_idx"]].assign(identity_boundary=True)
+        motion_keypoints = keypoints.merge(boundaries, on=["camera", "performer", "frame_idx"], how="left")
+        # A missing boundary frame splits the smoothing run as well as the velocity difference.
+        motion_keypoints.loc[motion_keypoints["identity_boundary"].eq(True), "score"] = np.nan
+    robust_upper_body = upper_body_motion_from_keypoints(
+        motion_keypoints, fps, frame_sizes, score_threshold, motion_config
+    )
+    motion = pd.concat([
+        basic_motion[~basic_motion["feature"].eq("upper_body")], robust_upper_body,
+    ], ignore_index=True, sort=False)
+    if not tracking.empty:
+        motion = motion.merge(tracking[["camera", "performer", "frame_idx", "scene_id", "identity_epoch"]],
+                              on=["camera", "performer", "frame_idx"], how="left", validate="many_to_one")
+        group = motion.groupby(["camera", "performer", "feature"], sort=False)
+        boundary = group["scene_id"].diff().ne(0) | group["identity_epoch"].diff().ne(0)
+        motion.loc[boundary, [column for column in motion if column.startswith("speed_")]] = np.nan
+
+    calibration_config = data.get("calibration", {})
+    calibration_path = config.resolve(calibration_config.get("output_file", "calibration/calibration.json"))
+    points_3d = pd.DataFrame()
+    reprojection = pd.DataFrame()
+    triangulation_status = "skipped: calibration file not found"
+    if calibration_config.get("triangulate_if_available", True) and calibration_path.exists():
+        points_3d, reprojection = triangulate_table(keypoints, calibration_path, score_threshold)
+        reprojection = reprojection_quality(
+            reprojection, float(data.get("qc", {}).get("reprojection_warn_px", 5.0))
+        )
+        triangulation_status = f"completed: {len(points_3d)} points"
+
+    upper_body_3d = upper_body_motion_from_3d(points_3d, fps, motion_config)
+    requested_motion_source = str(cross_config.get("motion_source", "auto"))
+    use_3d = requested_motion_source in {"auto", "3d"} and not upper_body_3d.empty
+    if requested_motion_source == "3d" and upper_body_3d.empty:
+        raise ValueError(
+            "3D performer correlation was requested, but calibrated four-keypoint torso tracks "
+            "are unavailable"
+        )
+    if requested_motion_source not in {"auto", "2d_body_scale", "3d"}:
+        raise ValueError(f"Unsupported performer correlation motion_source: {requested_motion_source}")
+    correlation_motion = motion
+    correlation_motion_source = "2d_body_scale"
+    if use_3d:
+        correlation_motion = pd.concat([motion, upper_body_3d], ignore_index=True, sort=False)
+        cross_config["label"] = "triangulated_3d_pair"
+        cross_config["cameras"] = {
+            "guitarist": "triangulated_3d", "bassist": "triangulated_3d",
+        }
+        correlation_motion_source = "3d_body_scale"
+        if cross_config.get("performers"):
+            cross_config["cameras"] = {role: "triangulated_3d" for role in cross_config["performers"]}
     frames = pd.DataFrame(frame_rows)
     video_times = frames["time_sec"].to_numpy()
     rms, flux = primary_audio.at_video_times(video_times)
@@ -276,7 +389,12 @@ def run_pipeline(config: AppConfig, max_seconds: float | None = None, max_frames
     onsets = pd.DataFrame({"onset_idx": np.arange(len(primary_audio.onset_times)),
                            "time_sec": primary_audio.onset_times,
                            "frame_idx": np.rint(primary_audio.onset_times * fps).astype(int)})
-    analysis_config = data.get("analysis", {})
+    periodic_config = dict(analysis_config.get("periodic_synchrony", {}))
+    periodic_result = None
+    if periodic_config.get("enabled", False):
+        periodic_result = analyze_periodic_synchrony(
+            motion, points_3d, audio_framewise, fps, periodic_config
+        )
     instrument_analysis = analysis_config.get("instrument_motion", {})
     instrument_motion = instrument_pose_motion(
         instruments, fps,
@@ -294,7 +412,17 @@ def run_pipeline(config: AppConfig, max_seconds: float | None = None, max_frames
         float(instrument_analysis.get("oscillation_min_duration_sec", .3)),
         float(instrument_analysis.get("ending_window_sec", 5.0)),
     )
-    performer_cross = performer_cross_correlations(motion, fps, float(analysis_config.get("max_lag_sec", 2.0)))
+    performer_cross = performer_cross_correlations(
+        correlation_motion, fps, float(analysis_config.get("max_lag_sec", 2.0)), cross_config,
+    )
+    performer_cross["motion_source"] = correlation_motion_source
+    performer_cross["normalization_method"] = (
+        "3d_mean_shoulder_width_and_torso_length"
+        if use_3d else "mean_shoulder_width_and_torso_length"
+    )
+    performer_cross["fixed_keypoints"] = ",".join((
+        "left_shoulder", "right_shoulder", "left_hip", "right_hip",
+    ))
     audio_motion = audio_motion_correlations(motion, audio_framewise, fps,
                                               float(analysis_config.get("max_lag_sec", 2.0)))
     event_average = event_triggered_average(motion, primary_audio.onset_times, fps,
@@ -316,33 +444,62 @@ def run_pipeline(config: AppConfig, max_seconds: float | None = None, max_frames
               "performer_cross_correlation": performer_cross, "audio_motion_lag": audio_motion,
               "onset_triggered_average": event_average, "qc_keypoints": keypoint_qc,
               "qc_instruments": instrument_qc, "qc_faces": face_qc, "qc_sync": sync_qc}
+    if periodic_result is not None:
+        tables.update({
+            "periodic_synchrony_signal": periodic_result.signals,
+            "wavelet_coherence": periodic_result.wavelet,
+            "wavelet_significant_regions": periodic_result.regions,
+            "periodic_synchrony_summary": periodic_result.summary,
+        })
     for name, table in tables.items():
         write_table(table, output_dir / "tables" / name, parquet)
+    if not tracking.empty:
+        write_table(tracking, output_dir / "tables" / "person_tracking", parquet)
+        tracking_qc = tracking.assign(missing=tracking["status"].eq("missing")).groupby(
+            ["camera", "performer"], as_index=False).agg(
+                frames=("frame_idx", "size"), missing_fraction=("missing", "mean"),
+                identity_segments=("identity_epoch", lambda values: values[values.ge(0)].nunique()))
+        write_table(tracking_qc, output_dir / "tables" / "qc_tracking", parquet)
 
-    calibration_config = data.get("calibration", {})
-    calibration_path = config.resolve(calibration_config.get("output_file", "calibration/calibration.json"))
-    triangulation_status = "skipped: calibration file not found"
-    if calibration_config.get("triangulate_if_available", True) and calibration_path.exists():
-        points_3d, reprojection = triangulate_table(keypoints, calibration_path, score_threshold)
-        reprojection = reprojection_quality(reprojection, float(data.get("qc", {}).get("reprojection_warn_px", 5.0)))
+    if not points_3d.empty:
         write_table(points_3d, output_dir / "tables" / "keypoints_3d", parquet)
         write_table(reprojection, output_dir / "tables" / "qc_reprojection", parquet)
-        triangulation_status = f"completed: {len(points_3d)} points"
+        write_table(upper_body_3d, output_dir / "tables" / "upper_body_motion_3d", parquet)
     save_graphs(motion, audio_framewise, performer_cross, event_average, output_dir / "graphs", instrument_motion)
+    if periodic_result is not None:
+        save_periodic_synchrony_graphs(
+            periodic_result.signals, periodic_result.wavelet, periodic_result.summary,
+            periodic_result.metadata, output_dir / "graphs",
+        )
     manifest = {
         "status": "completed", "fps": "30000/1001", "time_formula": "frame_idx * 1001 / 30000",
         "start_timecode": data["video"].get("start_timecode"),
         "input_shortest_frame_count": input_metadata["shortest_frame_count"],
+        "requested_start_seconds": start_seconds,
+        "first_frame_idx": start_frame,
+        "first_time_sec": analysis_start_time,
         "frames_processed": processed, "termination": termination,
-        "last_frame_idx": processed - 1 if processed else None,
-        "last_time_sec": (processed - 1) * 1001 / 30000 if processed else None,
+        "tracking_warmup_frames": warmup_frames,
+        "last_frame_idx": start_frame + processed - 1 if processed else None,
+        "last_time_sec": time_sec(start_frame + processed - 1) if processed else None,
         "triangulation": triangulation_status, "pose_backend": backend,
+        "tracked_performers": {camera: item["visible_performers"] for camera, item in camera_configs.items()},
+        "tracking": tracking_config,
+        "performer_pair_count": int(performer_cross["camera"].nunique()),
+        "performer_correlation_motion_source": correlation_motion_source,
+        "periodic_synchrony": (
+            periodic_result.metadata if periodic_result is not None else {"enabled": False}
+        ),
         "laeo": {
             "enabled": laeo_enabled,
             "performers": list(laeo_performers),
             "sigma_deg": laeo_sigma_deg,
             "smoothing": laeo_config.get("smoothing", {}),
+            "close_reference": laeo_config.get("close_reference", {}),
             "rows": len(laeo),
+            "valid_scores": int(laeo["laeo_score"].notna().sum()),
+            "interpolated_scores": int(laeo["laeo_score_was_interpolated"].sum()),
+            "smoothing_input_valid_scores": int(laeo["laeo_score_interpolated"].notna().sum()),
         },
         "scientific_warning": "mock pose output is synthetic and must not be used for research" if backend == "mock" else None,
     }

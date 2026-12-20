@@ -17,7 +17,8 @@ from .types import INSTRUMENT_POINTS, InstrumentPose, PoseDetection
 
 
 SKELETON = [(5, 6), (5, 7), (7, 9), (6, 8), (8, 10), (5, 11), (6, 12), (11, 12)]
-COLORS = {"guitarist": (0, 210, 255), "bassist": (255, 150, 0)}
+COLORS = {"guitarist": (0, 210, 255), "bassist": (255, 150, 0),
+          "vocalist": (180, 80, 255), "drummer": (80, 255, 80)}
 
 
 def write_table(table: pd.DataFrame, base: Path, parquet: bool) -> list[Path]:
@@ -43,6 +44,9 @@ def draw_overlay(frame: np.ndarray, assigned: dict[str, PoseDetection | None], i
         if detection is None:
             continue
         color = COLORS.get(performer, (0, 255, 0))
+        if detection.bbox is not None and len(detection.bbox) >= 4:
+            x1, y1, x2, y2 = np.rint(detection.bbox[:4]).astype(int)
+            cv2.rectangle(canvas, (x1, y1), (x2, y2), color, 2)
         for a, b in SKELETON:
             if max(a, b) < len(detection.scores) and min(detection.scores[a], detection.scores[b]) >= score_threshold:
                 cv2.line(canvas, tuple(np.rint(detection.keypoints[a]).astype(int)),
@@ -92,6 +96,23 @@ def save_graphs(motion: pd.DataFrame, audio: pd.DataFrame, cross: pd.DataFrame, 
             ax.plot(data["lag_sec"], data["correlation"], label=camera)
         ax.axvline(0, color="black", lw=.8); ax.legend(); ax.set(xlabel="lag (s)", ylabel="correlation")
         fig.tight_layout(); fig.savefig(directory / "performer_cross_correlation.png", dpi=150); plt.close(fig)
+        if {"performer_a", "performer_b"}.issubset(cross.columns):
+            pairs = list(cross.groupby(["performer_a", "performer_b"], sort=False))
+            columns = min(3, len(pairs))
+            rows = (len(pairs) + columns - 1) // columns
+            fig, axes = plt.subplots(rows, columns, figsize=(5 * columns, 3.5 * rows), squeeze=False,
+                                     sharex=True, sharey=True)
+            for ax, ((first, second), data) in zip(axes.ravel(), pairs):
+                ax.plot(data["lag_sec"], data["correlation"])
+                ax.axvline(0, color="black", lw=.7)
+                ax.set(title=f"{first} / {second}", xlabel=f"lag (s): positive = {second} follows",
+                       ylabel="Pearson r", ylim=(-1, 1))
+                ax.grid(alpha=.25)
+            for ax in axes.ravel()[len(pairs):]:
+                ax.set_visible(False)
+            fig.tight_layout()
+            fig.savefig(directory / "pairwise_cross_correlations.png", dpi=150)
+            plt.close(fig)
     if not event.empty:
         fig, ax = plt.subplots(figsize=(9, 5))
         for keys, data in event[event["feature"] == "upper_body"].groupby(["camera", "performer"]):
@@ -109,6 +130,74 @@ def save_graphs(motion: pd.DataFrame, audio: pd.DataFrame, cross: pd.DataFrame, 
             axes[0].set_ylabel("instrument axis angle (deg)"); axes[0].legend(fontsize=8, ncol=2)
             axes[1].set_ylabel("head-tip height (normalized)"); axes[1].set_xlabel("time (s)")
             fig.tight_layout(); fig.savefig(directory / "instrument_orientation_and_height.png", dpi=150); plt.close(fig)
+
+
+def save_periodic_synchrony_graphs(signals: pd.DataFrame, wavelet: pd.DataFrame,
+                                    summary: pd.DataFrame, metadata: dict,
+                                    directory: Path) -> None:
+    directory.mkdir(parents=True, exist_ok=True)
+    bands = list(dict.fromkeys(wavelet["band"].tolist())) if not wavelet.empty else []
+    fig, axes = plt.subplots(1 + len(bands), 1, figsize=(13, 3.2 + 3.2 * len(bands)),
+                             sharex=True, constrained_layout=True)
+    axes = np.atleast_1d(axes)
+    for performer, data in signals.groupby("performer"):
+        data = data.drop_duplicates("frame_idx").sort_values("time_sec")
+        axes[0].plot(data["time_sec"], data["signed_position"], lw=1, label=performer)
+    axes[0].axhline(0, color="black", lw=.6)
+    axes[0].set_ylabel("signed position\n(body scale)")
+    axes[0].set_title(
+        f"Periodic movement synchrony: {metadata.get('signal_source')} / {metadata.get('axis')}"
+    )
+    axes[0].legend()
+    for axis, band in zip(axes[1:], bands):
+        selected = wavelet[wavelet["band"].eq(band)]
+        coherence = selected.pivot(index="frequency_hz", columns="time_sec", values="coherence")
+        significant = selected.pivot(index="frequency_hz", columns="time_sec", values="significant")
+        mesh = axis.pcolormesh(
+            coherence.columns, coherence.index, coherence.to_numpy(), shading="auto",
+            vmin=0, vmax=1, cmap="viridis",
+        )
+        if significant.to_numpy(dtype=bool).any():
+            axis.contour(
+                significant.columns, significant.index,
+                significant.to_numpy(dtype=float), levels=[.5], colors="white", linewidths=1.0,
+            )
+        phase_rows = selected[selected["significant"]].copy()
+        if not phase_rows.empty:
+            stride = max(1, int(round(len(phase_rows) / 80)))
+            phase_rows = phase_rows.iloc[::stride]
+            phase_rad = phase_rows["relative_phase_rad"].to_numpy()
+            axis.quiver(
+                phase_rows["time_sec"], phase_rows["frequency_hz"],
+                np.cos(phase_rad), np.sin(phase_rad), color="white",
+                angles="xy", scale_units="xy", scale=12, width=.0025, alpha=.75,
+            )
+        axis.set_ylabel(f"{band}\nfrequency (Hz)")
+        axis.set_title("white contour/arrows: surrogate-significant coherence and relative phase")
+        fig.colorbar(mesh, ax=axis, label="wavelet coherence")
+    axes[-1].set_xlabel("video time (s)")
+    fig.savefig(directory / "periodic_synchrony_wavelet.png", dpi=150)
+    plt.close(fig)
+
+    if not summary.empty:
+        pivot = summary.pivot(index="segment", columns="band", values="phase_locking_value")
+        pivot = pivot.reindex(
+            index=list(dict.fromkeys(summary["segment"])),
+            columns=list(dict.fromkeys(summary["band"])),
+        )
+        fig, ax = plt.subplots(figsize=(max(9, len(pivot) * 1.6), 5))
+        pivot.plot.bar(ax=ax, ylim=(0, 1), color=["#4c78a8", "#f58518"][:len(pivot.columns)])
+        if not np.isfinite(pivot.to_numpy(dtype=float)).any():
+            ax.text(
+                .5, .5, "No surrogate-significant coherence; PLV is not estimated",
+                transform=ax.transAxes, ha="center", va="center", fontsize=12,
+            )
+        ax.set(ylabel="PLV within significant coherence", xlabel="segment")
+        ax.legend(title="musical band")
+        ax.tick_params(axis="x", rotation=25)
+        fig.tight_layout()
+        fig.savefig(directory / "periodic_synchrony_plv.png", dpi=150)
+        plt.close(fig)
 
 
 def write_manifest(path: Path, data: dict) -> None:

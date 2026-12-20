@@ -26,10 +26,32 @@ laeo:
   cameras: [cam_wide]
   performers: [bassist, guitarist]
   sigma_deg: 25.0
-  smoothing: {method: gaussian, radius_frames: 10, gaussian_sigma_frames: 4.0}
+  smoothing: {method: gaussian, radius_frames: 10, gaussian_sigma_frames: 4.0, max_gap_frames: 3}
+  close_reference:
+    enabled: true
+    minimum_track_frames: 3
+    weight_when_both: 0.5
+    smoothing: {method: gaussian, radius_frames: 10, gaussian_sigma_frames: 4.0}
+    performers:
+      bassist: {camera: cam_bass_close, yaw_deg: -46.2, pitch_deg: 10.5,
+                sigma_yaw_deg: 15.0, sigma_pitch_deg: 10.0}
+      guitarist: {camera: cam_guitar_close, yaw_deg: 40.6, pitch_deg: 4.4,
+                  sigma_yaw_deg: 15.0, sigma_pitch_deg: 10.0}
 instruments: {keypoint_csv: {}, score_threshold: 0.50}
 audio: {wav_path: null, source_camera: cam_wide, sample_rate: 48000, hop_length: 512}
-analysis: {max_lag_sec: 0.5, event_window_sec: 0.5}
+analysis:
+  max_lag_sec: 0.5
+  event_window_sec: 0.5
+  performer_cross_correlation:
+    label: close_pair
+    cameras: {guitarist: cam_guitar_close, bassist: cam_bass_close}
+    motion_source: auto
+    motion:
+      minimum_body_scale_px: 20.0
+      minimum_body_scale_m: 0.05
+      scale_reference: track_median
+      smoothing: {method: gaussian, radius_frames: 3, gaussian_sigma_frames: 1.5}
+  periodic_synchrony: {enabled: false}
 qc: {max_sync_lag_sec: 0.5, reprojection_warn_px: 5.0}
 output: {directory: out/mock, parquet: false, overlay_video: true, overlay_scale: 0.25}
 calibration:
